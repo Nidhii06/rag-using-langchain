@@ -11,3 +11,6 @@ wheels/
 
 # Environment variables / secrets
 .env
+
+# Personal PDFs
+pdfs/Dhruv_Sharma_Resume.pdf
