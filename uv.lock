@@ -1864,7 +1864,6 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "sentence-transformers" },
     { name = "streamlit" },
-    { name = "tools" },
 ]
 
 [package.metadata]
@@ -1879,7 +1878,6 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.5" },
     { name = "sentence-transformers", specifier = ">=6.3.0" },
     { name = "streamlit", specifier = ">=1.69.0" },
-    { name = "tools", specifier = ">=1.0.41" },
 ]
 
 [[package]]
@@ -2353,15 +2351,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c9/85/4a7c68111c057a6498f5bc721ef93b388b420bb31d7020759f18a5f0c2ec/tomlkit-0.15.3.tar.gz", hash = "sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81", size = 204435, upload-time = "2026-11-24T07:21:10.422Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c3/49/6b0a22e69c844c0b18cb66c206bdd791693d0cf845badc5f84e6448f2192/tomlkit-0.15.3-py3-none-any.whl", hash = "sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1", size = 55467, upload-time = "2026-11-24T07:21:11.239Z" },
-]
-
-[[package]]
-name = "tools"
-version = "1.0.41"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0e/b4/5686161d5f8b3c921acef6d7f3b832544a33e8e3631e58aba8ffb9c63ed5/tools-1.0.41.tar.gz", hash = "sha256:da168370043efe59f8f24af636d2192c51cdad51d5f9648f8a35c7401f69c548", size = 39093, upload-time = "2026-12-14T02:48:55.743Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/1d/d2e456b1551e6ef0adf6bfbb824605c01010fd094dcb96211c01bab26a2d/tools-1.0.41-py3-none-any.whl", hash = "sha256:a33cf3fa7ed1504dd7422a0070a9deb4c1863ccecdd4563e2d17894dd59267a2", size = 46013, upload-time = "2026-12-14T02:48:54.613Z" },
 ]
 
 [[package]]
