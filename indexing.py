@@ -31,7 +31,7 @@ text_splitter = RecursiveCharacterTextSplitter(
 
 all_splits = text_splitter.split_documents(docs)
 
-print(f"Split documentation into {len(all_splits)} chunks")
+print(f"Loaded {len(docs)} pages and split into {len(all_splits)} chunks")
 
 # Generate embeddings and store documents
 vector_store.add_documents(documents=all_splits)

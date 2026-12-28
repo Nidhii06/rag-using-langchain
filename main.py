@@ -10,14 +10,16 @@ import streamlit as st
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from langchain.chat_models import init_chat_model
-from langchain.messages import HumanMessage
-from langchain.tools import tool
+from langchain.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.documents import Document
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pypdf import PdfReader
+from langgraph.checkpoint.memory import InMemorySaver
 from dotenv import load_dotenv
+
+from filereader import read_pdf_pages
+from tools import create_search_documentation_tool
 
 load_dotenv()
 
@@ -184,21 +186,26 @@ def apply_dashboard_theme() -> None:
     )
 
 
-def uploaded_file_to_document(uploaded_file) -> Document:
-    """Extract text from a supported Streamlit UploadedFile."""
+def uploaded_file_to_documents(uploaded_file) -> list[Document]:
+    """Extract text from a supported Streamlit UploadedFile as Documents.
+
+    PDFs are returned as one Document per non-empty page with ``source`` and
+    1-based ``page`` metadata. Plain text and Markdown files return one Document.
+    """
     raw_data = uploaded_file.getvalue()
     suffix = uploaded_file.name.rsplit(".", 1)[-1].lower()
 
     if suffix == "pdf":
-        reader = PdfReader(io.BytesIO(raw_data))
-        text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    else:
-        text = raw_data.decode("utf-8", errors="replace")
+        documents = read_pdf_pages(io.BytesIO(raw_data), filename=uploaded_file.name)
+        if not documents:
+            raise ValueError(f"No readable text was found in {uploaded_file.name}.")
+        return documents
 
-    if not text.strip():
+    text = raw_data.decode("utf-8", errors="replace").strip()
+    if not text:
         raise ValueError(f"No readable text was found in {uploaded_file.name}.")
 
-    return Document(page_content=text, metadata={"source": uploaded_file.name})
+    return [Document(page_content=text, metadata={"source": uploaded_file.name})]
 
 
 def file_set_id(uploaded_files) -> str:
@@ -210,44 +217,125 @@ def file_set_id(uploaded_files) -> str:
     return digest.hexdigest()
 
 
-def build_agent(documents: list[Document]):
-    """Build a session-local vector index and Deep Agent."""
-    embeddings = HuggingFaceEmbeddings(
+@st.cache_resource(show_spinner="Loading embedding model...")
+def load_embeddings() -> HuggingFaceEmbeddings:
+    """Load and cache the local HuggingFace embedding model across reruns."""
+    return HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2"
     )
+
+
+@st.cache_resource
+def get_checkpointer() -> InMemorySaver:
+    """Return a single shared LangGraph InMemorySaver checkpointer."""
+    return InMemorySaver()
+
+
+def new_thread_id() -> str:
+    """Generate a unique conversation thread ID for LangGraph checkpointing."""
+    return f"conv-{uuid.uuid4().hex}"
+
+
+def thread_config(thread_id: str) -> dict:
+    """Build the LangGraph runnable config for a conversation thread."""
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def dedupe_and_group_sources(sources: list[dict]) -> list[dict]:
+    """Deduplicate identical chunks and group excerpts by (source, page)."""
+    seen_chunks: set[tuple[str, int | None, str]] = set()
+    grouped: dict[tuple[str, int | None], dict] = {}
+
+    for item in sources:
+        source = item.get("source", "unknown")
+        page = item.get("page")
+        content = (item.get("content") or "").strip()
+        chunk_key = (source, page, content)
+        if not content or chunk_key in seen_chunks:
+            continue
+        seen_chunks.add(chunk_key)
+
+        group_key = (source, page)
+        if group_key not in grouped:
+            grouped[group_key] = {
+                "source": source,
+                "page": page,
+                "chunks": [],
+            }
+        grouped[group_key]["chunks"].append(content)
+
+    return list(grouped.values())
+
+
+def get_thread_messages(agent, thread_id: str) -> list[dict]:
+    """Read persisted messages and per-turn retrieved sources from LangGraph."""
+    snapshot = agent.get_state(thread_config(thread_id))
+    raw_messages = snapshot.values.get("messages", []) if snapshot and snapshot.values else []
+    display_messages: list[dict] = []
+    pending_sources: list[dict] = []
+
+    for message in raw_messages:
+        if isinstance(message, HumanMessage):
+            pending_sources = []
+            text = getattr(message, "text", "") or str(message.content)
+            if text:
+                display_messages.append({"role": "user", "content": text, "sources": []})
+        elif isinstance(message, ToolMessage):
+            if message.name == "search_documentation" and isinstance(message.artifact, list):
+                pending_sources.extend(message.artifact)
+        elif isinstance(message, AIMessage):
+            text = getattr(message, "text", "")
+            if text and not getattr(message, "tool_calls", None):
+                display_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": text,
+                        "sources": dedupe_and_group_sources(pending_sources),
+                    }
+                )
+                pending_sources = []
+
+    return display_messages
+
+
+def render_sources(sources: list[dict]) -> None:
+    """Render retrieved document sources inside a collapsible Sources section."""
+    with st.expander("Sources"):
+        if not sources:
+            st.caption("No document sources were retrieved for this response.")
+            return
+        for group in sources:
+            source = group["source"]
+            page = group["page"]
+            heading = (
+                f"**Source: {source}, Page: {page}**"
+                if page is not None
+                else f"**Source: {source}**"
+            )
+            st.markdown(heading)
+            for idx, chunk_text in enumerate(group["chunks"], start=1):
+                if len(group["chunks"]) > 1:
+                    st.caption(f"Excerpt {idx}")
+                st.code(chunk_text, language=None, wrap_lines=True)
+
+
+def start_new_conversation() -> None:
+    """Create and activate a new isolated conversation thread ID."""
+    new_id = new_thread_id()
+    st.session_state.thread_ids.append(new_id)
+    st.session_state.active_thread_id = new_id
+
+
+def build_agent(documents: list[Document]):
+    """Build a session-local vector index and checkpointed Deep Agent."""
+    embeddings = load_embeddings()
     vector_store = InMemoryVectorStore(embeddings)
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
     chunks = splitter.split_documents(documents)
     vector_store.add_documents(chunks)
 
     backend = StateBackend()
-
-    @tool(parse_docstring=True)
-    def search_documentation(query: str) -> str:
-        """Search uploaded documents and save matching chunks to the agent filesystem.
-
-        Args:
-            query: Natural-language search query.
-
-        Returns:
-            File paths where retrieved chunks were saved under /retrieved/.
-        """
-        retrieved_docs = vector_store.similarity_search(query, k=min(4, len(chunks)))
-        batch_id = uuid.uuid4().hex[:8]
-        uploads: list[tuple[str, bytes]] = []
-        saved_paths: list[str] = []
-
-        for index, doc in enumerate(retrieved_docs, start=1):
-            path = f"/retrieved/{batch_id}/chunk_{index}.md"
-            content = (
-                f"# Source: {doc.metadata.get('source', 'unknown')}\n\n"
-                f"{doc.page_content}"
-            )
-            uploads.append((path, content.encode("utf-8")))
-            saved_paths.append(path)
-
-        backend.upload_files(uploads)
-        return f"Saved {len(saved_paths)} document chunks:\n" + "\n".join(saved_paths)
+    search_documentation = create_search_documentation_tool(vector_store, backend, k=4)
 
     instructions = (
         RAG_WORKFLOW_INSTRUCTIONS
@@ -265,6 +353,7 @@ def build_agent(documents: list[Document]):
         backend=backend,
         system_prompt=instructions,
         subagents=[analyst],
+        checkpointer=get_checkpointer(),
     )
     return agent, len(chunks)
 
@@ -279,7 +368,12 @@ def final_text(result: dict) -> str:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Document Q&A", page_icon="📚", layout="wide")
+    st.set_page_config(
+        page_title="Document Q&A",
+        page_icon="📚",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
     apply_dashboard_theme()
     st.markdown(
         """
@@ -295,8 +389,10 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
+    if "thread_ids" not in st.session_state:
+        initial_thread = new_thread_id()
+        st.session_state.thread_ids = [initial_thread]
+        st.session_state.active_thread_id = initial_thread
 
     with st.sidebar:
         st.markdown("### ◈ Knowledge base")
@@ -309,19 +405,26 @@ def main() -> None:
             "Process documents",
             type="primary",
             disabled=not uploaded_files,
-            use_container_width=True,
+            width="stretch",
         )
 
         if process_clicked:
             try:
                 current_file_set = file_set_id(uploaded_files)
                 with st.spinner("Reading, splitting, and indexing documents..."):
-                    documents = [uploaded_file_to_document(item) for item in uploaded_files]
+                    documents: list[Document] = []
+                    for item in uploaded_files:
+                        documents.extend(uploaded_file_to_documents(item))
                     agent, chunk_count = build_agent(documents)
                 st.session_state.agent = agent
                 st.session_state.file_set_id = current_file_set
-                st.session_state.messages = []
-                st.success(f"Indexed {len(documents)} files into {chunk_count} chunks.")
+                fresh_thread = new_thread_id()
+                st.session_state.thread_ids = [fresh_thread]
+                st.session_state.active_thread_id = fresh_thread
+                st.success(
+                    f"Indexed {len(uploaded_files)} files ({len(documents)} pages/docs) "
+                    f"into {chunk_count} chunks."
+                )
             except Exception as exc:
                 st.error(f"Could not process the documents: {exc}")
 
@@ -329,38 +432,51 @@ def main() -> None:
             if file_set_id(uploaded_files) != st.session_state.file_set_id:
                 st.warning("The selected files changed. Process them before asking questions.")
 
-        if st.button("Clear conversation", use_container_width=True):
-            st.session_state.messages = []
-            st.rerun()
+        if len(st.session_state.thread_ids) > 1:
+            st.selectbox(
+                "Conversation",
+                options=st.session_state.thread_ids,
+                format_func=lambda tid: f"Chat {st.session_state.thread_ids.index(tid) + 1} ({tid[-6:]})",
+                key="active_thread_id",
+            )
 
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+        st.button(
+            "New conversation",
+            on_click=start_new_conversation,
+            width="stretch",
+        )
+
+    active_thread_id = st.session_state.active_thread_id
+
+    if "agent" in st.session_state:
+        for message in get_thread_messages(st.session_state.agent, active_thread_id):
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+                if message["role"] == "assistant":
+                    render_sources(message["sources"])
 
     question = st.chat_input(
         "Ask a question about your documents",
         disabled="agent" not in st.session_state,
     )
     if question:
-        st.session_state.messages.append({"role": "user", "content": question})
         with st.chat_message("user"):
             st.markdown(question)
 
         with st.chat_message("assistant"):
             with st.spinner("Searching and analyzing your documents..."):
                 try:
-                    result = st.session_state.agent.invoke(
-                        {"messages": [HumanMessage(content=question)]}
+                    st.session_state.agent.invoke(
+                        {"messages": [HumanMessage(content=question)]},
+                        config=thread_config(active_thread_id),
                     )
-                    answer = final_text(result)
                 except Exception as exc:
-                    answer = f"I couldn't answer that question: {exc}"
-            st.markdown(answer)
-
-        st.session_state.messages.append({"role": "assistant", "content": answer})
+                    st.error(f"I couldn't answer that question: {exc}")
+                else:
+                    st.rerun()
 
     if "agent" not in st.session_state:
-        st.info("Upload and process at least one document to begin.")
+        st.info("Upload and process at least one document in the sidebar (click `>>` at the top-left if collapsed) to begin.")
 
 
 if __name__ == "__main__":
